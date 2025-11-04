@@ -1,0 +1,283 @@
+---
+title: "Intercoder Reliability"
+output: html_document
+date: "2025-09-02"
+---
+
+# Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = here::here())
+
+library(tidyverse)
+library(irr) # provides function to calculate Cohen's Kappa
+
+options(scipen=999)
+
+# dplyr setup
+select <- dplyr::select
+options(dplyr.summarise.inform = FALSE)
+```
+
+# Data wrangling
+
+```{r}
+# Function to clean code columns: lower case, strip whitespace, and coerce to vectors (splitting on commas)
+clean_annotation <- function(x) {
+  str_split(str_trim(str_to_lower(x)), "\\s*,\\s*") # split on commas
+}
+```
+
+```{r}
+# This is the master version with all rows coded
+coder1 <- readxl::read_excel("data/coder1.xlsx") %>% 
+  mutate(
+    # there were some empty cells in this version of the table, so just replacing those with a defined NA string to match the other version
+    major_categories=replace_na(major_categories, "NA"),
+    minor_categories=replace_na(minor_categories, "NA")
+  ) %>% 
+  mutate(
+    id=row_number(),
+    major_categories=lapply(major_categories, clean_annotation),
+    minor_categories=lapply(minor_categories, clean_annotation)
+  ) %>% 
+  relocate(id, .before=society)
+```
+
+```{r}
+# This is the 20% intercoder sample
+coder2 <- readxl::read_excel("data/coder2.xlsx") %>% 
+  mutate(
+    id=row_number(),
+    major_categories=lapply(major_categories, clean_annotation),
+    minor_categories=lapply(minor_categories, clean_annotation)
+  ) %>% 
+  relocate(id, .before=society)
+```
+
+```{r}
+# Combine the two tables, keeping only the rows that are non-null in the intercoder sample
+merged <- coder1 %>% 
+  rename(major_coder1=major_categories, minor_coder1=minor_categories) %>% 
+  mutate(major_coder2=coder2$major_categories, minor_coder2=coder2$minor_categories) %>% 
+  relocate(c(major_coder2, minor_coder2), .after=minor_coder1) %>% 
+  filter(!sapply(major_coder2, function(x) all(is.na(x) | length(x)==0))) %>% 
+  mutate(
+    major_coder1 = lapply(major_coder1, function(x) unique(unlist(x))),
+    major_coder2 = lapply(major_coder2, function(x) unique(unlist(x))),
+    minor_coder1 = lapply(minor_coder1, function(x) unique(unlist(x))),
+    minor_coder2 = lapply(minor_coder2, function(x) unique(unlist(x)))
+  )
+```
+
+```{r}
+# Export cleaned, combined data (converting code columns back to comma-separated lists for ease of viewing in spreadsheet software)
+merged_export <- merged %>%
+  mutate(
+    major_coder1 = sapply(major_coder1, function(x) paste(x, collapse = ", ")),
+    major_coder2 = sapply(major_coder2, function(x) paste(x, collapse = ", ")),
+    minor_coder1 = sapply(minor_coder1, function(x) paste(x, collapse = ", ")),
+    minor_coder2 = sapply(minor_coder2, function(x) paste(x, collapse = ", "))
+  )
+
+# write_csv(merged_export, "data/intercoder_sample.csv")
+```
+
+# Analysis
+
+## Jaccard similarity
+
+First, a very simple measure of intercoder agreement: set intersection between each coder's annotations for each row.
+
+```{r}
+jaccard <- function(a, b) {
+  length(intersect(a, b)) / length(union(a, b))
+}
+```
+
+```{r}
+merged$jaccard_major <- mapply(jaccard, merged$major_coder1, merged$major_coder2)
+merged$jaccard_minor <- mapply(jaccard, merged$minor_coder1, merged$minor_coder2)
+```
+
+```{r}
+mean(merged$jaccard_major)
+mean(merged$jaccard_minor)
+```
+
+
+## Cohen's Kappa
+
+And now a more sophisticated measure of agreement: Cohen's kappa for each individual category.
+
+```{r}
+# Expand annotations into binary incidence matrices (separately for major and minor categories)
+all_major_categories <- unique(unlist(c(merged$major_coder1, merged$major_coder2)))
+all_minor_categories <- unique(unlist(c(merged$minor_coder1, merged$minor_coder2)))
+
+binary_codes <- function(codes, categories) {
+  as.integer(categories %in% codes)
+}
+
+major_matrix_coder1 <- t(sapply(merged$major_coder1, binary_codes, categories=all_major_categories))
+major_matrix_coder2 <- t(sapply(merged$major_coder2, binary_codes, categories=all_major_categories))
+colnames(major_matrix_coder1) <- all_major_categories
+colnames(major_matrix_coder2) <- all_major_categories
+rownames(major_matrix_coder1) <- merged$id
+rownames(major_matrix_coder2) <- merged$id
+
+minor_matrix_coder1 <- t(sapply(merged$minor_coder1, binary_codes, categories=all_minor_categories))
+minor_matrix_coder2 <- t(sapply(merged$minor_coder2, binary_codes, categories=all_minor_categories))
+colnames(minor_matrix_coder1) <- all_minor_categories
+colnames(minor_matrix_coder2) <- all_minor_categories
+rownames(minor_matrix_coder1) <- merged$id
+rownames(minor_matrix_coder2) <- merged$id
+```
+
+```{r}
+major_kappa <- sapply(1:ncol(major_matrix_coder1), function(i) {
+  # select i-th category column from each coder
+  kappa2(cbind(major_matrix_coder1[, i], major_matrix_coder2[, i]))$value
+})
+
+names(major_kappa) <- colnames(major_matrix_coder1)
+
+major_kappa
+```
+
+```{r}
+minor_kappa <- sapply(1:ncol(minor_matrix_coder1), function(i) {
+  # select i-th category column from each coder
+  kappa2(cbind(minor_matrix_coder1[, i], minor_matrix_coder2[, i]))$value
+})
+
+names(minor_kappa) <- colnames(minor_matrix_coder1)
+
+minor_kappa
+```
+
+# Revised intercoder sample
+
+After talking through some areas of disagreement and revising the coding guide, each coder re-coded the sample. Here, we recalculate intercoder agreement on this revised sample.
+
+## Read in data
+
+```{r}
+revised_sample <- readxl::read_excel("data/intercoder_sample_revised.xlsx") %>% 
+  mutate(
+    major_coder1=lapply(major_coder1, clean_annotation),
+    major_coder2=lapply(major_coder2, clean_annotation),
+    minor_coder1=lapply(minor_coder1, clean_annotation),
+    minor_coder2=lapply(minor_coder2, clean_annotation)
+  ) %>% 
+  select(-c(jaccard_minor, jaccard_major)) %>% # remove the previous jaccard similarity scores 
+  mutate(
+    major_coder1 = lapply(major_coder1, function(x) unique(unlist(x))),
+    major_coder2 = lapply(major_coder2, function(x) unique(unlist(x))),
+    minor_coder1 = lapply(minor_coder1, function(x) unique(unlist(x))),
+    minor_coder2 = lapply(minor_coder2, function(x) unique(unlist(x)))
+  )
+```
+
+## Jaccard similarity
+
+```{r}
+revised_sample$jaccard_major <- mapply(jaccard, revised_sample$major_coder1, revised_sample$major_coder2)
+revised_sample$jaccard_minor <- mapply(jaccard, revised_sample$minor_coder1, revised_sample$minor_coder2)
+```
+
+```{r}
+mean(revised_sample$jaccard_major)
+mean(revised_sample$jaccard_minor)
+```
+
+## Cohen's Kappa
+
+```{r}
+# Expand annotations into binary incidence matrices (separately for major and minor categories)
+revised_major_matrix_coder1 <- t(sapply(revised_sample$major_coder1, binary_codes, categories=all_major_categories))
+revised_major_matrix_coder2 <- t(sapply(revised_sample$major_coder2, binary_codes, categories=all_major_categories))
+colnames(revised_major_matrix_coder1) <- all_major_categories
+colnames(revised_major_matrix_coder2) <- all_major_categories
+rownames(revised_major_matrix_coder1) <- revised_sample$id
+rownames(revised_major_matrix_coder2) <- revised_sample$id
+
+revised_minor_matrix_coder1 <- t(sapply(revised_sample$minor_coder1, binary_codes, categories=all_minor_categories))
+revised_minor_matrix_coder2 <- t(sapply(revised_sample$minor_coder2, binary_codes, categories=all_minor_categories))
+colnames(revised_minor_matrix_coder1) <- all_minor_categories
+colnames(revised_minor_matrix_coder2) <- all_minor_categories
+rownames(revised_minor_matrix_coder1) <- revised_sample$id
+rownames(revised_minor_matrix_coder2) <- revised_sample$id
+```
+
+```{r}
+revised_major_kappa <- sapply(1:ncol(revised_major_matrix_coder1), function(i) {
+  # select i-th category column from each coder
+  kappa2(cbind(revised_major_matrix_coder1[, i], revised_major_matrix_coder2[, i]))$value
+})
+
+names(revised_major_kappa) <- colnames(revised_major_matrix_coder1)
+
+revised_major_kappa
+```
+
+```{r}
+revised_minor_kappa <- sapply(1:ncol(minor_matrix_coder1), function(i) {
+  # select i-th category column from each coder
+  kappa2(cbind(revised_minor_matrix_coder1[, i], revised_minor_matrix_coder2[, i]))$value
+})
+
+names(revised_minor_kappa) <- colnames(revised_minor_matrix_coder1)
+
+revised_minor_kappa
+```
+
+## Confidence rating
+
+In the revised sample, the two coders also rated their confidence that each row was definitely an example of peer culture (rather than something encouraged or facilitated by adults) on a scale of 1-3:
+
+1. Good reason to think that this is not peer culture
+2. We can reasonably infer that this is peer culture
+3. The paragraph is absolutely explicit about this being peer culture
+
+```{r}
+mean(revised_sample$coder1_confidence)
+mean(revised_sample$coder2_confidence)
+```
+
+```{r}
+revised_sample %>% 
+  select(c(id, major_coder1, minor_coder1, coder1_confidence)) %>% 
+  pivot_longer(cols = c(major_coder1, minor_coder1),
+               names_to = "type",
+               names_pattern = "(.*)_coder1",
+               values_to = "code") %>%
+  unnest(code) %>%
+  group_by(type, code) %>%
+  summarise(mean_confidence = mean(coder1_confidence)) %>% 
+  group_by(type) %>% 
+  arrange(desc(mean_confidence), .by_group=TRUE)
+```
+
+```{r}
+revised_sample %>% 
+  select(c(id, major_coder2, minor_coder2, coder2_confidence)) %>% 
+  pivot_longer(cols = c(major_coder2, minor_coder2),
+               names_to = "type",
+               names_pattern = "(.*)_coder2",
+               values_to = "code") %>%
+  unnest(code) %>%
+  group_by(type, code) %>%
+  summarise(mean_confidence = mean(coder2_confidence)) %>% 
+  group_by(type) %>% 
+  arrange(desc(mean_confidence), .by_group=TRUE)
+```
+
+# Session info
+
+```{r}
+sessionInfo()
+```
+
+
